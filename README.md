@@ -50,3 +50,7 @@ RcLite's structure is similar to a `Box<(T,counter)>`, where the counter is stor
 ### Features
 
 By default, RcLite uses a counter size of half the word size for 64-bit systems, with the `usize-for-small-platforms` feature enabled. This is because overflowing a 32-bit counter is harder compared to overflowing 16-bit counters. If you wish to use the half register size on other platforms, you can disable the default features by setting `default-features = false`. This will result in the use of 16-bit counters on 32-bit platforms and 8-bit counters on 16-bit platforms.
+
+## Contributing
+
+Before contributing, please read my [contribution rules](https://github.com/fereidani/contribution-rules).

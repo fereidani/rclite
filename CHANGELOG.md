@@ -1,5 +1,12 @@
 # rclite Changelog
 
+## [0.4.3] - 2026-12-30
+
+- Fixed undefined behavior in `Arc::try_unwrap`, `Arc::unwrap_or_clone` and `make_mut`.
+- Improved performance of `Rc::clone` and moving large values out.
+- Made `Arc` covariant, like std.
+- Removed `branches` dependency.
+
 ## [0.4.1] - 2025-12-17
 
 - Update branches to 0.4

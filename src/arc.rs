@@ -1,9 +1,9 @@
 use crate::{ucount, AtomicCounter};
-use alloc::{alloc::dealloc, boxed::Box};
-use branches::unlikely;
+use alloc::{
+    alloc::{alloc, handle_alloc_error, Layout},
+    boxed::Box,
+};
 use core::{
-    alloc::Layout,
-    cell::UnsafeCell,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -11,7 +11,7 @@ use core::{
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
-    sync::atomic::{fence, Ordering},
+    sync::atomic::Ordering,
 };
 
 // The barrier prevents the counter value from overflowing, ensuring that
@@ -28,7 +28,7 @@ const BARRIER: ucount = 64;
 
 #[repr(C)]
 struct ArcInner<T> {
-    data: UnsafeCell<T>,
+    data: T,
     counter: AtomicCounter,
 }
 
@@ -58,11 +58,9 @@ struct ArcInner<T> {
 /// reference-counted values between threads, consider using
 /// [`Rc<T>`][`crate::Rc<T>`] instead, which has lower overhead.
 ///
-/// [`Arc<T>`] can be used with [Send] and [Sync] types only, so make sure that
-/// the type T you're using with it implements these traits. Keep in mind that
-/// [`Arc<T>`] only ensures thread safety for the reference count, not the data
-/// stored in it. To make the data itself thread-safe, you may need to pair
-/// [`Arc<T>`] with a `Send`+`Sync` type, such as `rclite::Mutex<T>`.
+/// [`Arc<T>`] implements [Send] and [Sync] when `T` implements both traits.
+/// For shared mutation across threads, consider `std::sync::Mutex<T>` or
+/// atomic types.
 ///
 /// # Cloning references
 ///
@@ -112,12 +110,11 @@ impl<T> Arc<T> {
     #[inline]
     pub fn new(data: T) -> Arc<T> {
         let inner = Box::new(ArcInner {
-            data: UnsafeCell::new(data),
+            data,
             counter: AtomicCounter::new(1),
         });
         Arc {
-            // Safety: box is always not null
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
+            ptr: NonNull::from(Box::leak(inner)),
             phantom: PhantomData,
         }
     }
@@ -169,7 +166,7 @@ impl<T> Arc<T> {
     #[inline]
     pub fn into_raw(this: Self) -> *const T {
         let ptr = Self::as_ptr(&this);
-        core::mem::forget(this);
+        forget(this);
         ptr
     }
 
@@ -228,7 +225,7 @@ impl<T> Arc<T> {
     #[inline]
     #[must_use]
     pub fn strong_count(&self) -> usize {
-        self.inner().counter.load(Ordering::Acquire) as usize
+        self.counter().load(Ordering::Acquire) as usize
     }
 
     /// Compares if two Arcs reference the same allocation, similar to ptr::eq.
@@ -272,25 +269,27 @@ impl<T> Arc<T> {
     #[inline]
     pub fn try_unwrap(this: Self) -> Result<T, Self> {
         if this.is_unique() {
-            // SAFETY: there is only one reference to Arc it's safe to move out value of T
-            // from Arc and destroy the container
-            unsafe {
-                let inner = Box::from_raw(this.ptr.as_ptr());
-                core::mem::forget(this);
-                let val = core::ptr::read(inner.data.get());
-                core::mem::forget(inner.data);
-                Ok(val)
-            }
+            // SAFETY: We own the only reference.
+            Ok(unsafe { Self::unwrap_unchecked(this) })
         } else {
             Err(this)
         }
     }
 
+    // The caller must own the allocation exclusively. Move directly into the
+    // destination so large values don't pass through an intermediate Result.
+    #[inline]
+    unsafe fn unwrap_unchecked(this: Self) -> T {
+        let ptr = this.ptr;
+        forget(this);
+        Box::from_raw(ptr.as_ptr()).data
+    }
+
     #[inline(always)]
-    fn inner(&self) -> &ArcInner<T> {
-        // SAFETY: inner is protected by counter, it will not get released unless drop
-        // of the last owner get called.
-        unsafe { self.ptr.as_ref() }
+    fn counter(&self) -> &AtomicCounter {
+        // SAFETY: This live handle keeps the allocation alive. Borrow only the
+        // counter, so that this never counts as a read of the payload.
+        unsafe { &(*self.ptr.as_ptr()).counter }
     }
 
     /// Returns `true` if this is the only reference to the underlying data.
@@ -311,7 +310,10 @@ impl<T> Arc<T> {
     /// ```
     #[inline]
     fn is_unique(&self) -> bool {
-        self.inner().counter.load(Ordering::Acquire) == 1
+        // Every caller owns the handle or holds it by &mut, so nobody can clone
+        // it after we observe one. Acquire synchronizes with the other owners'
+        // release decrements.
+        self.counter().load(Ordering::Acquire) == 1
     }
 
     /// Returns a mutable reference to the inner value of the given `Arc` if
@@ -389,15 +391,14 @@ impl<T> Arc<T> {
     /// [`get_mut`]: Arc::get_mut
     #[inline]
     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
-        unsafe { &mut *(*this.ptr.as_ptr()).data.get() }
+        &mut (*this.ptr.as_ptr()).data
     }
 
-    // The non-inlined portion of `drop` that simply invokes the destructor.
-    // We rely on the compiler to determine whether it is beneficial to inline the
-    // destructor or not. Unlike the standard library, we don't explicitly mark
-    // this section as inline(never) and leave it to the compiler's discretion to
-    // decide if inlining the function is cheap and necessary.
+    // Only the last owner may reclaim the allocation. Box also frees it
+    // if the destructor of T unwinds.
     unsafe fn drop_slow(&mut self) {
+        // Not drop(..): a Box argument is noalias, which breaks payloads that
+        // read themselves through a raw pointer in their destructor.
         let _ = Box::from_raw(self.ptr.as_ptr());
     }
 
@@ -426,27 +427,26 @@ impl<T> Arc<T> {
     ///     (None, Some(3)) | (Some(3), None)
     /// ));
     /// ```
+    #[inline]
     pub fn into_inner(this: Self) -> Option<T> {
-        let this = core::mem::ManuallyDrop::new(this);
-
-        let inner = this.inner();
-
-        if inner.counter.fetch_sub(1, Ordering::Release) != 1 {
-            // if it's not sole owner of the Arc, return None, it's safe to not manually
-            // drop `this` as we manually semantically removed it from the counter
+        let this = mem::ManuallyDrop::new(this);
+        if !this.release() {
             return None;
         }
+        // SAFETY: We released the last reference and suppressed the normal drop.
+        Some(unsafe { Self::unwrap_unchecked(mem::ManuallyDrop::into_inner(this)) })
+    }
 
-        inner.counter.load(Ordering::Acquire);
-
-        Some(unsafe {
-            // Move data out of ArcInner
-            let value = core::ptr::read(inner.data.get());
-            // Deallocate the pointer of ArcInner but avoid running Drop of data, as data is
-            // semantically moved.
-            dealloc(this.ptr.as_ptr() as *mut u8, Layout::new::<ArcInner<T>>());
-            value
-        })
+    // Both Drop and into_inner must synchronize with all prior owners before
+    // touching the data. Only the thread that observes 1 needs it.
+    #[inline]
+    fn release(&self) -> bool {
+        if self.counter().fetch_sub(1, Ordering::Release) != 1 {
+            return false;
+        }
+        // A load, not a fence, because ThreadSanitizer does not model fences.
+        self.counter().load(Ordering::Acquire);
+        true
     }
 
     /// Constructs a new `Arc<MaybeUninit<T>>` with uninitialized contents.
@@ -476,13 +476,23 @@ impl<T> Arc<T> {
     ///
     /// * [`Arc::assume_init`]: Converts `Arc<MaybeUninit<T>>` to `Arc<T>` after initialization.
     /// * [`Arc::new`]: Constructs a new `Arc<T>` with initialized contents.
-    pub fn new_uninit() -> Arc<mem::MaybeUninit<T>> {
-        let inner = Box::new(ArcInner {
-            data: UnsafeCell::new(MaybeUninit::uninit()),
-            counter: AtomicCounter::new(1),
-        });
+    #[inline]
+    pub fn new_uninit() -> Arc<MaybeUninit<T>> {
+        // Allocate directly. Box::new would move a T-sized uninitialized value
+        // through the stack in unoptimized builds.
+        let layout = Layout::new::<ArcInner<MaybeUninit<T>>>();
+        // SAFETY: The counter makes the layout non-zero-sized. Only the counter
+        // needs initialization, and assigning it never reads the payload.
+        let ptr = unsafe {
+            let ptr = alloc(layout) as *mut ArcInner<MaybeUninit<T>>;
+            if ptr.is_null() {
+                handle_alloc_error(layout);
+            }
+            (*ptr).counter = AtomicCounter::new(1);
+            NonNull::new_unchecked(ptr)
+        };
         Arc {
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -524,10 +534,12 @@ impl<T> Arc<MaybeUninit<T>> {
     /// * [`MaybeUninit::assume_init`]: The underlying method for assuming initialization.
     ///
     pub unsafe fn assume_init(self) -> Arc<T> {
-        let ptr = self.ptr.as_ptr();
+        // Both inner types use repr(C), and MaybeUninit<T> has the same
+        // size and alignment as T. The caller guarantees initialization.
+        let ptr = self.ptr.cast();
         forget(self);
         Arc {
-            ptr: NonNull::new_unchecked(ptr as *mut ArcInner<T>),
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -564,37 +576,11 @@ impl<T: Clone> Arc<T> {
     /// ```
     #[inline]
     pub fn unwrap_or_clone(this: Self) -> T {
-        Arc::try_unwrap(this).unwrap_or_else(|rc| (*rc).clone())
-    }
-
-    /// Creates a new Arc<T> object that is a clone of the current Arc<T>
-    /// object.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - A reference to the current Arc<T> object to be cloned.
-    ///
-    /// # Returns
-    ///
-    /// A new Arc<T> object that shares the same data as the original Arc<T>
-    /// object in a new memory location.
-    ///
-    /// # Performance Considerations
-    ///
-    /// By pre-allocating memory and writing the cloned data to it, this
-    /// function can potentially improve performance by avoiding unnecessary
-    /// memory copy operations.
-    #[inline]
-    fn optimized_clone(&self) -> Arc<T> {
-        let mut buffer: Box<MaybeUninit<ArcInner<T>>> = Box::new(MaybeUninit::uninit());
-        let ptr = unsafe {
-            (*buffer.as_ptr()).data.get().write(T::clone(self));
-            (*buffer.as_mut_ptr()).counter = AtomicCounter::new(1);
-            NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut ArcInner<T>)
-        };
-        Arc {
-            ptr,
-            phantom: PhantomData,
+        if this.is_unique() {
+            // SAFETY: We own the only reference.
+            unsafe { Self::unwrap_unchecked(this) }
+        } else {
+            T::clone(&this)
         }
     }
 
@@ -639,9 +625,31 @@ impl<T: Clone> Arc<T> {
     #[inline]
     pub fn make_mut(this: &mut Arc<T>) -> &mut T {
         if !this.is_unique() {
-            *this = this.optimized_clone();
+            let copy = Self::copy_shared(&**this);
+            // Install the new owner before running any destructor of the old one.
+            drop(mem::replace(this, copy));
         }
+        // SAFETY: Either the original was unique or we just allocated a fresh copy.
         unsafe { Self::get_mut_unchecked(this) }
+    }
+
+    // Keep make_mut small enough to inline even when T has a costly destructor.
+    // It borrows only the value, so the compiler knows that the handle does not
+    // change and keeps its pointer in a register on the unique path.
+    #[cold]
+    #[inline(never)]
+    fn copy_shared(data: &T) -> Self {
+        // Allocate first so large clones can go directly into their final
+        // location. If clone panics, the uninitialized allocation is freed.
+        let mut copy = Self::new_uninit();
+        // SAFETY: The fresh allocation is unique. Only assume initialization
+        // after writing a complete T into its MaybeUninit slot.
+        unsafe {
+            Arc::get_mut_unchecked(&mut copy)
+                .as_mut_ptr()
+                .write(T::clone(data));
+            copy.assume_init()
+        }
     }
 }
 
@@ -649,7 +657,8 @@ impl<T> Deref for Arc<T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        unsafe { &*(self.inner().data.get() as *const T) }
+        // SAFETY: This live handle keeps the allocation alive.
+        unsafe { &(*self.ptr.as_ptr()).data }
     }
 }
 
@@ -660,24 +669,16 @@ impl<T> From<T> for Arc<T> {
     }
 }
 
-#[inline(never)]
-fn drop_arc_and_panic_no_inline<T>(ptr: NonNull<ArcInner<T>>) {
-    drop(Arc {
-        ptr,
-        phantom: PhantomData,
-    });
-    panic!("reference counter overflow");
-}
-
 impl<T> Clone for Arc<T> {
     #[inline]
     fn clone(&self) -> Self {
-        let count = self.inner().counter.fetch_add(1, Ordering::Relaxed);
-        if unlikely(count >= ucount::MAX - BARRIER) {
-            // turn back the counter to its initial state as this function will not return a
-            // valid [`Arc<T>`]. It uses `drop_arc_and_panic_no_inline` to drop value to
-            // reduce overhead of clone inlining in user code.
-            drop_arc_and_panic_no_inline(self.ptr);
+        let counter = self.counter();
+        let count = counter.fetch_add(1, Ordering::Relaxed);
+        if count >= ucount::MAX - BARRIER {
+            // turn back the counter to its initial state as this function will
+            // not return a valid [`Arc<T>`].
+            counter.fetch_sub(1, Ordering::Relaxed);
+            crate::handle_overflow();
         }
         Self {
             ptr: self.ptr,
@@ -689,12 +690,10 @@ impl<T> Clone for Arc<T> {
 impl<T> Drop for Arc<T> {
     #[inline]
     fn drop(&mut self) {
-        if self.inner().counter.fetch_sub(1, Ordering::Release) != 1 {
-            return;
+        if self.release() {
+            // SAFETY: We released the last reference.
+            unsafe { self.drop_slow() };
         }
-        fence(Ordering::Acquire);
-        // SAFETY: this is the last owner of the ptr, it is safe to drop data
-        unsafe { self.drop_slow() };
     }
 }
 
@@ -818,3 +817,20 @@ impl<T> AsRef<T> for Arc<T> {
 }
 
 impl<T> Unpin for Arc<T> {}
+
+#[test]
+fn clone_at_limit_preserves_count() {
+    extern crate std;
+
+    let value = Arc::new(());
+    let counter = value.counter();
+    let limit = ucount::MAX - BARRIER;
+    // Simulate the last available slot without allocating billions of handles.
+    counter.store(limit - 1, Ordering::Relaxed);
+    let last = value.clone();
+    assert!(std::panic::catch_unwind(|| value.clone()).is_err());
+    assert_eq!(Arc::strong_count(&value), limit as usize);
+    drop(last);
+    assert_eq!(Arc::strong_count(&value), (limit - 1) as usize);
+    counter.store(1, Ordering::Relaxed);
+}

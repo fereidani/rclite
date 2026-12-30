@@ -32,6 +32,8 @@ jobs:
         run: cargo build --release --verbose
       - name: Test with Cargo (Release)
         run: cargo test --release --verbose
+      - name: Check optimized clone and value extraction
+        run: sh tests/check-codegen.sh
   miri_test:
     name: "Miri Test"
     runs-on: ubuntu-latest
@@ -46,9 +48,10 @@ jobs:
       - name: Test with Miri
         run: cargo miri test
   miri_test_with_flags:
-    name: "Miri Test (RUSTFLAGS)"
+    name: "Miri Test (randomized layout and recursive validation)"
     env:
       RUSTFLAGS: "-Z randomize-layout"
+      MIRIFLAGS: "-Zmiri-recursive-validation"
     runs-on: ubuntu-latest
     needs: [miri_test]
     steps:

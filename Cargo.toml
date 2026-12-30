@@ -16,9 +16,6 @@ readme = "README.md"
 default = ["usize-for-small-platforms"]
 usize-for-small-platforms = []
 
-[dependencies]
-branches = { version = "0.5", default-features = false }
-
 [dev-dependencies]
 criterion = "0.4"
 rayon = "1"
@@ -41,4 +38,8 @@ harness = false
 
 [[bench]]
 name = "arc_btree"
+harness = false
+
+[[bench]]
+name = "unwrap"
 harness = false

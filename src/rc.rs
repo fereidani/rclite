@@ -1,6 +1,8 @@
 use crate::ucount;
-use alloc::boxed::Box;
-use branches::{assume, unlikely};
+use alloc::{
+    alloc::{alloc, handle_alloc_error, Layout},
+    boxed::Box,
+};
 use core::{
     cell::Cell,
     fmt,
@@ -41,14 +43,12 @@ impl<T> Rc<T> {
     /// ```
     #[inline]
     pub fn new(data: T) -> Rc<T> {
+        let inner = Box::new(RcInner {
+            data,
+            counter: Cell::new(1),
+        });
         Rc {
-            // Safety: box is always not null
-            ptr: unsafe {
-                NonNull::new_unchecked(Box::leak(Box::new(RcInner {
-                    data,
-                    counter: Cell::new(1),
-                })))
-            },
+            ptr: NonNull::from(Box::leak(inner)),
             phantom: PhantomData,
         }
     }
@@ -58,13 +58,6 @@ impl<T> Rc<T> {
         // SAFETY: inner is protected by counter, it will not get released unless drop
         // of the last owner get called.
         unsafe { self.ptr.as_ref() }
-    }
-
-    #[inline]
-    fn inner_mut(&mut self) -> &mut RcInner<T> {
-        // SAFETY: inner is protected by counter, it will not get released unless drop
-        // of the last owner get called.
-        unsafe { self.ptr.as_mut() }
     }
 
     /// Constructs a new `Pin<Rc<T>>`. If `T` does not implement `Unpin`, then
@@ -114,7 +107,7 @@ impl<T> Rc<T> {
     #[inline]
     pub fn into_raw(this: Self) -> *const T {
         let ptr = Self::as_ptr(&this);
-        core::mem::forget(this);
+        forget(this);
         ptr
     }
 
@@ -240,7 +233,7 @@ impl<T> Rc<T> {
         if this.is_unique() {
             // SAFETY: there is only one reference to Rc it's safe to make a mutable
             // reference
-            Some(&mut this.inner_mut().data)
+            unsafe { Some(Self::get_mut_unchecked(this)) }
         } else {
             None
         }
@@ -284,7 +277,7 @@ impl<T> Rc<T> {
     /// [`get_mut`]: Rc::get_mut
     #[inline]
     pub unsafe fn get_mut_unchecked(this: &mut Self) -> &mut T {
-        &mut this.inner_mut().data
+        &mut (*this.ptr.as_ptr()).data
     }
 
     /// If there's only one strong reference, returns the inner value. If not,
@@ -305,24 +298,24 @@ impl<T> Rc<T> {
     #[inline]
     pub fn try_unwrap(this: Self) -> Result<T, Self> {
         if this.is_unique() {
-            // SAFETY: there is only one reference to Rc it's safe to move out value of T
-            // from Rc and destroy the container
-            unsafe {
-                let inner = Box::from_raw(this.ptr.as_ptr());
-                core::mem::forget(this);
-                let val = inner.data;
-                Ok(val)
-            }
+            // SAFETY: We own the only reference.
+            Ok(unsafe { Self::unwrap_unchecked(this) })
         } else {
             Err(this)
         }
     }
 
-    // The non-inlined portion of `drop` that simply invokes the destructor.
-    // We rely on the compiler to determine whether it is beneficial to inline the
-    // destructor or not. Unlike the standard library, we don't explicitly mark
-    // this section as inline(never) and leave it to the compiler's discretion to
-    // decide if inlining the function is cheap and necessary.
+    // The caller must own the allocation exclusively. Move directly into the
+    // destination so large values don't pass through an intermediate Result.
+    #[inline]
+    unsafe fn unwrap_unchecked(this: Self) -> T {
+        let ptr = this.ptr;
+        forget(this);
+        Box::from_raw(ptr.as_ptr()).data
+    }
+
+    // Only the last owner may reclaim the allocation. Box also frees it
+    // if the destructor of T unwinds.
     unsafe fn drop_slow(&mut self) {
         let _ = Box::from_raw(self.ptr.as_ptr());
     }
@@ -330,8 +323,8 @@ impl<T> Rc<T> {
     /// Extracts and returns the inner value from an `Rc` if it has exactly one
     /// strong reference.
     ///
-    /// If the `Rc` has more than one strong reference or outstanding weak
-    /// references, it returns `None` and drops the `Rc`.
+    /// If the `Rc` has more than one strong reference, this returns `None`
+    /// and drops the `Rc`.
     ///
     /// By calling `Rc::into_inner` on every clone of this `Rc`, it is
     /// guaranteed that exactly one of the calls will return the inner
@@ -352,11 +345,16 @@ impl<T> Rc<T> {
     /// assert_eq!(Rc::into_inner(cloned2).unwrap(), 42);
     /// ```
     ///
-    /// This function is equivalent to `Rc::try_unwrap(this).ok()`. (Note that
-    /// these are not equivalent for [`Arc`](crate::sync::Arc), due to race
-    /// conditions that do not apply to `Rc`.
+    /// This function is equivalent to `Rc::try_unwrap(this).ok()`. For
+    /// `Arc`, concurrent calls to `try_unwrap` can all return `Err`.
+    #[inline]
     pub fn into_inner(this: Self) -> Option<T> {
-        Rc::try_unwrap(this).ok()
+        if this.is_unique() {
+            // SAFETY: We own the only reference.
+            Some(unsafe { Self::unwrap_unchecked(this) })
+        } else {
+            None
+        }
     }
 
     /// Constructs a new `Rc<MaybeUninit<T>>` with uninitialized contents.
@@ -386,13 +384,21 @@ impl<T> Rc<T> {
     ///
     /// * [`Rc::assume_init`]: Converts `Rc<MaybeUninit<T>>` to `Rc<T>` after initialization.
     /// * [`Rc::new`]: Constructs a new `Rc<T>` with initialized contents.
-    pub fn new_uninit() -> Rc<mem::MaybeUninit<T>> {
-        let inner = Box::new(RcInner {
-            data: MaybeUninit::uninit(),
-            counter: Cell::new(1),
-        });
+    #[inline]
+    pub fn new_uninit() -> Rc<MaybeUninit<T>> {
+        let layout = Layout::new::<RcInner<MaybeUninit<T>>>();
+        // SAFETY: The counter makes the layout non-zero-sized. Only the counter
+        // needs initialization, and assigning it never reads the payload.
+        let ptr = unsafe {
+            let ptr = alloc(layout) as *mut RcInner<MaybeUninit<T>>;
+            if ptr.is_null() {
+                handle_alloc_error(layout);
+            }
+            (*ptr).counter = Cell::new(1);
+            NonNull::new_unchecked(ptr)
+        };
         Rc {
-            ptr: unsafe { NonNull::new_unchecked(Box::leak(inner)) },
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -434,10 +440,12 @@ impl<T> Rc<MaybeUninit<T>> {
     /// * [`MaybeUninit::assume_init`]: The underlying method for assuming initialization.
     ///
     pub unsafe fn assume_init(self) -> Rc<T> {
-        let ptr = self.ptr.as_ptr();
+        // Both inner types use repr(C), and MaybeUninit<T> has the same
+        // size and alignment as T. The caller guarantees initialization.
+        let ptr = self.ptr.cast();
         forget(self);
         Rc {
-            ptr: NonNull::new_unchecked(ptr as *mut RcInner<T>),
+            ptr,
             phantom: PhantomData,
         }
     }
@@ -473,35 +481,11 @@ impl<T: Clone> Rc<T> {
     /// ```
     #[inline]
     pub fn unwrap_or_clone(this: Self) -> T {
-        Rc::try_unwrap(this).unwrap_or_else(|rc| (*rc).clone())
-    }
-
-    /// Creates a new Rc<T> object that is a clone of the current Rc<T> object.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - A reference to the current Rc<T> object to be cloned.
-    ///
-    /// # Returns
-    ///
-    /// A new Rc<T> object that shares the same data as the original Rc<T>
-    /// object in a new memory location.
-    ///
-    /// # Performance Considerations
-    ///
-    /// By pre-allocating memory and writing the cloned data to it, this
-    /// function can potentially improve performance by avoiding unnecessary
-    /// memory copy operations.
-    fn optimized_clone(&self) -> Rc<T> {
-        let mut buffer: Box<MaybeUninit<RcInner<T>>> = Box::new(MaybeUninit::uninit());
-        let ptr = unsafe {
-            (&mut (*buffer.as_mut_ptr()).data as *mut T).write(T::clone(self));
-            (*buffer.as_mut_ptr()).counter = Cell::new(1);
-            NonNull::new_unchecked(Box::leak(buffer) as *mut _ as *mut RcInner<T>)
-        };
-        Rc {
-            ptr,
-            phantom: PhantomData,
+        if this.is_unique() {
+            // SAFETY: We own the only reference.
+            unsafe { Self::unwrap_unchecked(this) }
+        } else {
+            T::clone(&this)
         }
     }
 
@@ -546,9 +530,27 @@ impl<T: Clone> Rc<T> {
     #[inline]
     pub fn make_mut(this: &mut Rc<T>) -> &mut T {
         if !this.is_unique() {
-            *this = this.optimized_clone();
+            Self::copy_shared(this);
         }
+        // SAFETY: Either the original was unique or we just allocated a fresh copy.
         unsafe { Self::get_mut_unchecked(this) }
+    }
+
+    // Keep make_mut small enough to inline even when T has a costly destructor.
+    fn copy_shared(this: &mut Self) {
+        // Allocate first so large clones can go directly into their final
+        // location. If clone panics, the uninitialized allocation is freed.
+        let mut copy = Self::new_uninit();
+        // SAFETY: The fresh allocation is unique. Only assume initialization
+        // after writing a complete T into its MaybeUninit slot.
+        let copy = unsafe {
+            Rc::get_mut_unchecked(&mut copy)
+                .as_mut_ptr()
+                .write(T::clone(this));
+            copy.assume_init()
+        };
+        // Install the new owner before running any destructor of the old one.
+        drop(mem::replace(this, copy));
     }
 }
 
@@ -572,13 +574,20 @@ impl<T> Clone for Rc<T> {
     fn clone(&self) -> Self {
         let counter = &self.inner().counter;
         let value = counter.get();
-        unsafe { assume(value != 0) };
-        let value = value.wrapping_add(1);
-        // SAFETY: counter is ensured to be used in single threaded environment only
-        if unlikely(value == 0) {
-            panic!("reference counter overflow");
+        // Let the optimizer see that a freshly cloned Rc cannot be unique.
+        if value == 0 {
+            // SAFETY: This live Rc contributes at least one reference.
+            unsafe { core::hint::unreachable_unchecked() }
         }
+        let value = value.wrapping_add(1);
+        // Store first to allow a single in-memory increment.
         counter.set(value);
+        if value == 0 {
+            // Restore the count before any panic hook can observe it. Keeping
+            // this store visible lets LLVM cancel a paired clone and drop.
+            counter.set(ucount::MAX);
+            crate::handle_overflow();
+        }
         Self {
             ptr: self.ptr,
             phantom: PhantomData,
@@ -590,14 +599,10 @@ impl<T> Drop for Rc<T> {
     #[inline]
     fn drop(&mut self) {
         let counter = &self.inner().counter;
-        let value = counter.get();
-        unsafe {
-            assume(value != 0);
-        }
-        if value != 1 {
-            let value = value.wrapping_sub(1);
-            counter.set(value);
-        } else {
+        let value = counter.get().wrapping_sub(1);
+        counter.set(value);
+        if value == 0 {
+            // SAFETY: We released the last reference.
             unsafe { self.drop_slow() };
         }
     }
@@ -723,3 +728,20 @@ impl<T> AsRef<T> for Rc<T> {
 }
 
 impl<T> Unpin for Rc<T> {}
+
+#[test]
+fn clone_at_limit_preserves_count() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let value = Rc::new(());
+    let counter = &value.inner().counter;
+    // Simulate the last available slot without allocating billions of handles.
+    counter.set(ucount::MAX - 1);
+    let last = value.clone();
+    assert!(catch_unwind(AssertUnwindSafe(|| value.clone())).is_err());
+    assert_eq!(Rc::strong_count(&value), ucount::MAX as usize);
+    drop(last);
+    assert_eq!(Rc::strong_count(&value), (ucount::MAX - 1) as usize);
+    counter.set(1);
+}

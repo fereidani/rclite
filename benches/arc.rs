@@ -9,20 +9,16 @@ struct TestStruct {
     y: u8,
 }
 
+// Criterion 0.4 black-boxes arrays with a volatile read of every element.
+// Make the input opaque by reference so we measure construction instead.
+#[allow(clippy::incompatible_msrv)]
 fn create_arc_benchmark(c: &mut Criterion) {
+    let data = [42; 1024];
     c.bench_function("rclite::Arc::new", |b| {
-        b.iter(|| {
-            let data = black_box([42; 1024]);
-
-            RcliteArc::new(data)
-        })
+        b.iter(|| RcliteArc::new(*std::hint::black_box(&data)))
     });
     c.bench_function("std::sync::Arc::new", |b| {
-        b.iter(|| {
-            let data = black_box([42; 1024]);
-
-            Arc::new(data)
-        })
+        b.iter(|| Arc::new(*std::hint::black_box(&data)))
     });
 }
 

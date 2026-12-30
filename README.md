@@ -14,38 +14,33 @@
 [doc-badge]: https://img.shields.io/docsrs/rclite?style=for-the-badge
 [doc-url]: https://docs.rs/rclite
 
-RcLite is a lightweight reference-counting solution for Rust that serves as an alternative to the standard library's reference-counting. It offers both multi-threaded and single-threaded reference counting options with improved performance and reduced memory overhead, boasting at least 50% and up to 100% decrease in memory overhead compared to the standard library reference counting. RcLite is a suitable option when weak references are not necessary and optimizing for performance and memory usage is a priority.
+RcLite provides single-threaded `Rc` and thread-safe `Arc` for sized values. Each allocation stores the value first, followed by a single strong reference count. This keeps the data at offset zero and saves the space a weak count would occupy.
 
 ## Why use RcLite?
 
-- It's faster and smaller
-- Uses less memory
-- It provides lightweight drop-in replacements for standard library `std::sync::Arc` and `std::rc::Rc`
-- It supports `no_std` with extern alloc
+- Smaller counters than the standard library on 64-bit targets
+- Familiar `std::rc::Rc` and `std::sync::Arc` APIs
+- Supports `no_std` with `alloc`
 
 ## Why not use RcLite?
 
 - It does not provide weak references
 - It does not support data as DSTs
-- With RcLite in 64-bit systems, you only can have `4,294,967,296 - 256` live references to an object which requires about 32GBs of ram for holding all these references to this single object location. if you need to have `18,446,744,073,709,551,616` live references to an object, use the standard library. In other systems with smaller pointer sizes like 32-bit, you will have `usize::MAX` live references limitation that is the same as the standard library.
+- On 64-bit targets the maximum strong count of an `Rc` is `u32::MAX` (4,294,967,295). On smaller targets the limit is `usize::MAX` by default, or the maximum of the smaller counter selected below. `Arc` stops slightly earlier, at `MAX - 512` on 64-bit targets and `MAX - 64` on 32-bit targets. Cloning at the limit panics.
 
 ## Comparison
 
 |                            | rclite::{Arc,Rc} | std::\*::{Arc,Rc} |
 | -------------------------- | :--------------: | :---------------: |
-| Overhead in 64-bit systems |     4 bytes      |     16 bytes      |
-| Overhead in 32-bit systems |   4 or 2 bytes   |      8 bytes      |
-| Overhead in 16-bit systems |   2 or 1 bytes   |      4 bytes      |
+| Counters on 64-bit systems |     4 bytes      |     16 bytes      |
+| Counters on 32-bit systems |   4 or 2 bytes   |      8 bytes      |
+| Counters on 16-bit systems |   2 or 1 bytes   |      4 bytes      |
 | Weak References            |        ❌        |        ✅         |
 | DST Support                |        ❌        |        ✅         |
 
-In 64-bit systems, RcLite has an advantage over the standard library's Arc as it can utilize the memory padding area, using only 4 bytes to store the counter. This results in a reduction in memory usage, as there is less memory waste on padding. However, in situations where there is not enough padding available in the structure, RcLite will have an overhead of 8 bytes, which is still half of the standard library's overhead.
+The table shows counter storage. Alignment and allocator rounding also affect memory use. For example, on x86-64 with Rust 1.101, both RcLite types request 8 bytes for a `u32` and 16 bytes for a `u64`. The corresponding standard library types request 24 bytes in both cases. A `Box<u32>` requests 4 bytes.
 
-For instance, in 64-bit systems, `Rc<u32>` and `Arc<u32>` allocate the same amount of memory as `Box<u32>`, since the `Box<u32>` allocation will be padded to `u64` by the allocator.
-
-In 32-bit and 16-bit systems, the memory overhead of the RcLite will be 50% of the standard library.
-
-RcLite's structure is similar to a `Box<(T,counter)>`, where the counter is stored after the data, as opposed to being the first field in the standard library. This eliminates the need for pointer calculation when accessing the data, but also restricts RcLite from supporting DSTs.
+Run `cargo bench --bench unwrap` to compare extraction for small and large values, including shared and unique ownership.
 
 ### Features
 
